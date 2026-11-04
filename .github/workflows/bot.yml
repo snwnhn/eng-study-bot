@@ -1,0 +1,41 @@
+name: study-bot
+on:
+  schedule:
+    - cron: "0 22 * * *"   # 매일 07:00 KST 아침 응원
+    - cron: "0 14 * * *"   # 매일 23:00 KST 밤 리마인드
+    - cron: "5 15 * * 0"   # 매주 월 00:05 KST 주간 정산
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "morning / night / settle"
+        required: true
+        default: settle
+concurrency: study-bot
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: sudo apt-get update -q && sudo apt-get install -y -q poppler-utils
+      - run: pip install requests "gspread>=6" google-auth
+      - name: Run bot
+        env:
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          WEBHOOK_SETTLE: ${{ secrets.WEBHOOK_SETTLE }}
+          WEBHOOK_STUDY: ${{ secrets.WEBHOOK_STUDY }}
+          WEBHOOK_WORD: ${{ secrets.WEBHOOK_WORD }}
+          GOOGLE_SA_JSON: ${{ secrets.GOOGLE_SA_JSON }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+        run: |
+          MODE="${{ github.event.inputs.mode }}"
+          if [ -z "$MODE" ]; then
+            case "${{ github.event.schedule }}" in
+              "0 22 * * *") MODE=morning ;;
+              "0 14 * * *") MODE=night ;;
+              "5 15 * * 0") MODE=settle ;;
+            esac
+          fi
+          python bot.py "$MODE"
