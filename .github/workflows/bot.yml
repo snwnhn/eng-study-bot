@@ -2,7 +2,7 @@ name: study-bot
 on:
   schedule:
     - cron: "0 22 * * *"   # 매일 07:00 KST 아침 응원
-    - cron: "0 14 * * *"   # 매일 23:00 KST 밤 리마인드
+    - cron: "30 13 * * *"  # 매일 22:30 KST 밤 리마인드
     - cron: "5 15 * * 0"   # 매주 월 00:05 KST 주간 정산
   workflow_dispatch:
     inputs:
@@ -34,7 +34,7 @@ jobs:
           if [ -z "$MODE" ]; then
             case "${{ github.event.schedule }}" in
               "0 22 * * *") MODE=morning ;;
-              "0 14 * * *") MODE=night ;;
+              "30 13 * * *") MODE=night ;;
               "5 15 * * 0") MODE=settle ;;
             esac
           fi
