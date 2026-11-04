@@ -45,11 +45,15 @@ STUDY_AM = [
 KST = dt.timezone(dt.timedelta(hours=9))
 D = dt.timedelta
 API = "https://discord.com/api/v10"
-HEADERS = {"Authorization": f"Bot {os.environ.get('DISCORD_TOKEN', '')}"}
-WEBHOOK_SETTLE = os.environ.get("WEBHOOK_SETTLE")
-WEBHOOK_STUDY = os.environ.get("WEBHOOK_STUDY")
-WEBHOOK_WORD = os.environ.get("WEBHOOK_WORD")
-SHEET_ID = os.environ.get("SHEET_ID", "").strip()
+def env(k):
+    return os.environ.get(k, "").strip()  # 시크릿 앞뒤 공백·줄바꿈 제거
+
+
+HEADERS = {"Authorization": f"Bot {env('DISCORD_TOKEN')}"}
+WEBHOOK_SETTLE = env("WEBHOOK_SETTLE")
+WEBHOOK_STUDY = env("WEBHOOK_STUDY")
+WEBHOOK_WORD = env("WEBHOOK_WORD")
+SHEET_ID = env("SHEET_ID")
 USER2NAME = {u: n for n, u in MEMBERS}
 
 
@@ -177,7 +181,7 @@ def open_sheet():
     import gspread
     from google.oauth2.service_account import Credentials
     creds = Credentials.from_service_account_info(
-        json.loads(os.environ["GOOGLE_SA_JSON"]),
+        json.loads(env("GOOGLE_SA_JSON")),
         scopes=["https://www.googleapis.com/auth/spreadsheets",
                 "https://www.googleapis.com/auth/drive"])
     return creds, gspread.authorize(creds).open_by_key(SHEET_ID)
@@ -245,7 +249,8 @@ def settle():
     time.sleep(4)  # 수식 재계산 대기
 
     # 2) 시트 수식이 계산한 결과 읽기
-    goal, unit = num(ws.get("L2")), num(ws.get("L3"))
+    U = ValueRenderOption.unformatted
+    goal, unit = num(ws.get("L2", value_render_option=U)), num(ws.get("L3", value_render_option=U))
     rows = [(n, row_of[n]) for n, _ in MEMBERS if n in row_of]
     got = ws.batch_get([f"L{r}" for _, r in rows] + [f"{COL_FINE}{r}" for _, r in rows],
                        value_render_option=ValueRenderOption.unformatted)
@@ -271,8 +276,11 @@ def settle():
             pass
         sh.duplicate_sheet(ws.id, insert_sheet_index=len(sh.worksheets()), new_sheet_name=tab)
 
-    # 5) 정산방에 올리기
+    # 5) 정산방에 올리기 (표 캡처 이미지 + 제목 한 줄)
     title = f"주간 정산 ({wk:%m/%d} ~ {wk + D(days=6):%m/%d})"
+    short = [f"📊 **{title}** · 합계 {int(total):,}원"]
+    if not_found:
+        short.append("❗ 시트에 없는 이름: " + ", ".join(not_found))
     lines = [f"📊 **{title}**",
              f"기준: 단어+공부 둘 다 인증한 날 주 {int(goal)}회 · 부족 1회당 {int(unit):,}원", "",
              "💸 **벌금 대상**"] + (fined or ["• 없음 🎉"])
@@ -293,7 +301,7 @@ def settle():
         lines.append("❗ 시트에 없는 이름: " + ", ".join(not_found))
     if SHOW_LINK:
         lines.append(f"📎 시트: https://docs.google.com/spreadsheets/d/{SHEET_ID}")
-    post(WEBHOOK_SETTLE, "\n".join(lines), [(f"settle_{wk:%Y-%m-%d}.png", png, "image/png")])
+    post(WEBHOOK_SETTLE, "\n".join(short), [(f"settle_{wk:%Y-%m-%d}.png", png, "image/png")])
     print("\n".join(lines))
 
 
