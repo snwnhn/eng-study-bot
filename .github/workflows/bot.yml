@@ -1,16 +1,18 @@
 name: study-bot
 on:
-  schedule:
+  schedule:  # 예비용(GitHub 예약은 몇 시간씩 늦을 수 있음). 정시 실행은 구글 시트 Apps Script가 workflow_dispatch로 깨움
     - cron: "0 22 * * *"   # 매일 07:00 KST 아침 응원
+    - cron: "0 11 * * *"   # 매일 20:00 KST 저녁 알림
     - cron: "30 13 * * *"  # 매일 22:30 KST 밤 리마인드
     - cron: "5 15 * * 0"   # 매주 월 00:05 KST 주간 정산
   workflow_dispatch:
     inputs:
       mode:
-        description: "morning / night / settle"
+        description: "morning / evening / night / settle / check(점검, 게시 안 함)"
         required: true
-        default: settle
-concurrency: study-bot
+        default: check
+concurrency:
+  group: study-bot-${{ github.event.inputs.mode || github.event.schedule }}
 jobs:
   run:
     runs-on: ubuntu-latest
@@ -34,8 +36,10 @@ jobs:
           if [ -z "$MODE" ]; then
             case "${{ github.event.schedule }}" in
               "0 22 * * *") MODE=morning ;;
+              "0 11 * * *") MODE=evening ;;
               "30 13 * * *") MODE=night ;;
               "5 15 * * 0") MODE=settle ;;
             esac
           fi
+          echo "mode=$MODE"
           python bot.py "$MODE"
