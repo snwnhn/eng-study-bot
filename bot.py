@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""영어 스터디 디스코드 자동 봇 — morning / night / settle (구글 시트 연동)"""
+"""영어 스터디 디스코드 자동 봇 — morning / evening / night / settle / check (구글 시트 연동)
+
+실행 시각(KST)은 Apps Script가 정시에 workflow_dispatch로 깨우고, GitHub 예약 실행은 예비용.
+모드마다 허용 시간대가 있고, 같은 날(정산은 같은 주) 이미 올렸으면 다시 올리지 않음."""
 import os, sys, json, time, subprocess, tempfile
 import datetime as dt
 import requests
@@ -11,7 +14,7 @@ CH_WORD  = "1560094879445418035"   # 단어 인증
 CH_REST  = "1567488692610793562"   # 휴식 신청
 ADMIN    = "2hseungwon"            # '불참 이름 사유'를 올릴 수 있는 관리자
 SHEET_TAB = "벌금 계산기"           # 구글 시트 탭 이름
-CAPTURE_RANGE = "B1:Q25"           # 캡처할 범위
+CAPTURE_RANGE = "B1:Q27"           # 캡처할 범위 (10명 기준)
 COL_REST, COL_ABSENT, COL_REASON, COL_FINE = "N", "O", "P", "Q"
 ARCHIVE = True                     # 매주 주차 탭 복사 보관
 SHOW_LINK = True                   # 정산 글에 시트 링크 표시
@@ -25,7 +28,9 @@ MEMBERS = [  # (시트 B열 이름, 디스코드 사용자명)
     ("준성", "iseonyu_"),
     ("채영", "caeyeong0356"),
     ("유담", "yudamkim"),
+    ("선정", "yuseonjeong1044"),
 ]
+JOIN = {"선정": "2026-12-21"}  # 중간 합류 멤버: 합류 주 월요일 (그 전 주는 '합류 전' 불참 처리)
 WORD_AM = [
     "☀️ 좋은 아침이에요! 하루 10단어면 1년에 3,650단어예요. 오늘도 단어 인증 기다릴게요 📚",
     "🌱 굿모닝! 오늘 외운 단어가 내일의 문장이 됩니다. 오늘도 단어 인증 잊지 마세요!",
@@ -40,6 +45,17 @@ STUDY_AM = [
     "🚀 Today is a great day to learn English! 오늘도 공부 인증 화이팅!",
     "🎧 듣기든 읽기든 좋아요. 오늘도 영어와 함께하는 하루 보내요!",
 ]
+# 저녁 8시 알림 (⏰로 시작해야 중복 방지가 인식함). {label}=단어/공부, {what}=인증할 것, {tags}=멘션
+EVENING = [
+    "⏰ 저녁 8시 체크! 오늘 {label} 인증이 아직이에요 👀\n{tags}\n자정까지 4시간 남았어요. {what}, 10분이면 충분해요 💪",
+    "⏰ Hey {tags}!\n오늘 {label} 인증이 아직 안 보여요 🤔 It's not too late! 지금 올리면 오늘 인증으로 인정돼요.",
+    "⏰ 오늘의 {label} 인증, 잊으신 거 아니죠? 🙈\n{tags}\n타일러가 되는 길도 하루 한 걸음부터! {what} 기다릴게요 🚶",
+    "⏰ Friendly reminder ✋ 오늘 {label} 인증 칸이 비어 있어요.\n{tags}\n벌금 500원보다 {what}가 훨씬 이득이에요 😎",
+    "⏰ 8 PM check-in! 🔔 {label} 인증 아직인 분들\n{tags}\nLet's get it done before midnight 🌙",
+]
+WHAT = {"단어": "단어·표현 10개", "공부": "공부 사진 한 장"}
+# 모드별 허용 시간대 (KST, 시작 시각 이상 ~ 끝 시각 미만). 늦게 도착한 예약 실행은 건너뜀
+WINDOW = {"morning": ("06:00", "12:00"), "evening": ("19:30", "22:00"), "night": ("22:00", "24:00")}
 # ======================================================
 
 KST = dt.timezone(dt.timedelta(hours=9))
@@ -55,6 +71,42 @@ WEBHOOK_STUDY = env("WEBHOOK_STUDY")
 WEBHOOK_WORD = env("WEBHOOK_WORD")
 SHEET_ID = env("SHEET_ID")
 USER2NAME = {u: n for n, u in MEMBERS}
+
+
+def in_window(mode, now):
+    a, b = WINDOW[mode]
+    hm = now.hour * 60 + now.minute
+    to_m = lambda s: int(s[:2]) * 60 + int(s[3:])
+    if to_m(a) <= hm < to_m(b):
+        return True
+    print(f"{mode}: 허용 시간대({a}~{b})가 아니라 건너뜀 (지금 {now:%H:%M} KST)")
+    return False
+
+
+def posted_by_bot(ch, since, pred):
+    """since 이후 ch에 웹후크/봇이 올린 글 중 pred(내용)를 만족하는 글이 있는지 (중복 방지)"""
+    try:
+        after = snowflake(since)
+        while True:
+            batch = api_get(f"/channels/{ch}/messages", {"limit": 100, "after": after})
+            if not batch:
+                return False
+            for m in batch:
+                if (m.get("webhook_id") or m["author"].get("bot")) and pred(m.get("content", "")):
+                    return True
+            after = max(batch, key=lambda m: int(m["id"]))["id"]
+            if len(batch) < 100:
+                return False
+    except Exception as e:
+        print("중복 확인 실패 → 그대로 진행:", e)
+        return False
+
+
+def joined(name, day):
+    """day(날짜/일시)가 합류일 이후인지"""
+    j = JOIN.get(name)
+    d = day.date() if hasattr(day, "hour") else day
+    return j is None or d >= dt.date.fromisoformat(j)
 
 
 def midnight(t):
@@ -147,33 +199,120 @@ def post(hook, content, files=None):
     r.raise_for_status()
 
 
-def morning():
-    i = dt.datetime.now(KST).toordinal()
-    post(WEBHOOK_WORD, WORD_AM[i % len(WORD_AM)])
-    post(WEBHOOK_STUDY, STUDY_AM[i % len(STUDY_AM)])
-
-
-def night():
+def morning(dry=False):
     now = dt.datetime.now(KST)
-    if now.hour < 18:
-        print("밤 시간대가 아니라 건너뜀")
+    if not dry and not in_window("morning", now):
         return
+    i = now.toordinal()
+    for ch, hook, msgs in [(CH_WORD, WEBHOOK_WORD, WORD_AM), (CH_STUDY, WEBHOOK_STUDY, STUDY_AM)]:
+        if posted_by_bot(ch, midnight(now), lambda t: t in msgs):
+            print("오늘 아침 응원 이미 올림 → 건너뜀")
+            continue
+        text = msgs[i % len(msgs)]
+        print(text) if dry else post(hook, text)
+
+
+def missing_today(now):
+    """오늘 단어/공부 채널별 미인증 멤버 [(이름, 사용자명)] (휴식·불참·합류 전 제외)"""
     today = midnight(now)
     d = today.weekday()
     mon = today - D(days=d)
     rested, _, absent, _ = rest_info(mon)
-    skip = set(rested) | set(absent)
+    skip = set(rested) | set(absent) | {n for n, _ in MEMBERS if not joined(n, today)}
+    out = {}
+    for ch, label in [(CH_WORD, "단어"), (CH_STUDY, "공부")]:
+        done = posted_days(ch, mon)
+        out[label] = [(n, u) for n, u in MEMBERS if n not in skip and d not in done[n]]
+    return out
+
+
+def evening(dry=False):
+    now = dt.datetime.now(KST)
+    if not dry and not in_window("evening", now):
+        return
+    miss = missing_today(now)
+    ids = member_ids()
+    i = now.toordinal()
+    for ch, label, hook in [(CH_WORD, "단어", WEBHOOK_WORD), (CH_STUDY, "공부", WEBHOOK_STUDY)]:
+        if not miss[label]:
+            print(f"저녁 {label}: 전원 인증 완료 → 알림 없음")
+            continue
+        if not dry and posted_by_bot(ch, midnight(now), lambda t: t.startswith("⏰")):
+            print(f"저녁 {label}: 오늘 이미 알림 → 건너뜀")
+            continue
+        tags = " ".join(f"<@{ids[u]}>" if u in ids else n for n, u in miss[label])
+        text = EVENING[(i + (label == "공부")) % len(EVENING)].format(label=label, what=WHAT[label], tags=tags)
+        print(text) if dry else post(hook, text)
+
+
+def night(dry=False):
+    now = dt.datetime.now(KST)
+    if not dry and not in_window("night", now):
+        return
+    miss = missing_today(now)
     ids = member_ids()
     for ch, label, hook in [(CH_WORD, "단어", WEBHOOK_WORD), (CH_STUDY, "공부", WEBHOOK_STUDY)]:
-        done = posted_days(ch, mon)
-        missing = [(n, u) for n, u in MEMBERS if n not in skip and d not in done[n]]
+        if not dry and posted_by_bot(ch, midnight(now), lambda t: t.startswith("🌙")):
+            print(f"밤 {label}: 오늘 이미 리마인드 → 건너뜀")
+            continue
+        missing = miss[label]
         if missing:
             tags = " ".join(f"<@{ids[u]}>" if u in ids else n for n, u in missing)
             text = (f"🌙 오늘 {label} 인증 마감(자정 00:00)이 얼마 안 남았어요!\n"
                     f"아직 인증 안 한 분: {tags}\n지금 올리면 오늘 인증으로 인정돼요 💪")
         else:
             text = f"🌙 오늘 {label} 인증 전원 완료! 다들 수고했어요 👏"
-        post(hook, text)
+        print(text) if dry else post(hook, text)
+
+
+def hook_channel(hook):
+    """웹후크 URL → 채널 ID"""
+    try:
+        r = requests.get(hook, timeout=30)
+        r.raise_for_status()
+        return r.json().get("channel_id")
+    except Exception as e:
+        print("웹후크 채널 조회 실패:", e)
+        return None
+
+
+def check():
+    """아무 글도 올리지 않고 설정 점검 + 오늘 저녁/밤 알림 미리보기"""
+    ok = True
+    names = {}
+    try:
+        ms = api_get(f"/guilds/{GUILD_ID}/members", {"limit": 1000})
+        names = {m["user"]["username"]: (m.get("nick") or m["user"].get("global_name") or "") for m in ms}
+    except Exception as e:
+        ok = False
+        print("❌ 서버 멤버 조회 실패:", e)
+    for n, u in MEMBERS:
+        if names and u not in names:
+            ok = False
+        print(f"{'✅' if (not names or u in names) else '❌'} {n} = {u} {names.get(u, '(서버에 없음)')}"
+              + (f" · 합류 {JOIN[n]}" if n in JOIN else ""))
+    for k, h in [("단어", WEBHOOK_WORD), ("공부", WEBHOOK_STUDY), ("정산", WEBHOOK_SETTLE)]:
+        cid = hook_channel(h)
+        ok &= bool(cid)
+        print(f"{'✅' if cid else '❌'} 웹후크 {k} → 채널 {cid}")
+    try:
+        _, sh = open_sheet()
+        col_b = sh.worksheet(SHEET_TAB).get("B5:B60")
+        rows = {str(r[0]).strip() for r in col_b if r and str(r[0]).strip()}
+        for n, _ in MEMBERS:
+            ok &= n in rows
+            print(f"{'✅' if n in rows else '❌'} 시트 이름 {n}")
+    except Exception as e:
+        ok = False
+        print("❌ 시트 열기 실패:", e)
+    now = dt.datetime.now(KST)
+    print(f"--- 오늘({now:%m/%d %H:%M} KST) 저녁 알림 미리보기 ---")
+    evening(dry=True)
+    print("--- 밤 리마인드 미리보기 ---")
+    night(dry=True)
+    print("점검 결과:", "이상 없음" if ok else "문제 있음")
+    if not ok:
+        sys.exit(1)
 
 
 # ---------- 구글 시트 ----------
@@ -222,8 +361,16 @@ def settle():
     now = dt.datetime.now(KST)
     this_mon = midnight(now) - D(days=now.weekday())
     wk = this_mon - D(days=7)  # 지난주 월요일
+    mark = f"주간 정산 ({wk:%m/%d} ~"
+    ch_settle = hook_channel(WEBHOOK_SETTLE)
+    if ch_settle and posted_by_bot(ch_settle, this_mon, lambda t: mark in t):
+        print(f"{mark} 이미 올림 → 건너뜀")
+        return
     word, study = posted_days(CH_WORD, wk), posted_days(CH_STUDY, wk)
     rested, _, absent, month_used = rest_info(wk)
+    for n, _ in MEMBERS:
+        if not joined(n, wk):
+            absent.setdefault(n, "합류 전")
     next_rest, next_over, _, _ = rest_info(this_mon)
 
     creds, sh = open_sheet()
@@ -306,4 +453,4 @@ def settle():
 
 
 if __name__ == "__main__":
-    {"morning": morning, "night": night, "settle": settle}[sys.argv[1]]()
+    {"morning": morning, "evening": evening, "night": night, "settle": settle, "check": check}[sys.argv[1]]()
