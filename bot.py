@@ -399,6 +399,13 @@ def ledger_ws(sh):
         return ws
 
 
+def norm_date(v):
+    """'2026-10-26', '2026. 10. 26', '2026/10/26' 등 → '2026-10-26' (아니면 빈 문자열)"""
+    import re
+    m = re.findall(r"\d+", str(v))
+    return f"{int(m[0]):04d}-{int(m[1]):02d}-{int(m[2]):02d}" if len(m) >= 3 and len(m[0]) == 4 else ""
+
+
 def is_paid(v):
     return v is True or str(v).strip().upper() in ("TRUE", "O", "Y", "완료", "입금")
 
@@ -430,7 +437,8 @@ def update_ledger(sh, wk, fines, since):
     recs = []
     for r in rows:
         r = (r + [""] * 6)[:6]
-        if str(r[0]).strip() and str(r[2]).strip():
+        r[0] = norm_date(r[0])
+        if r[0] and str(r[2]).strip():
             recs.append(r)
     key = {(str(r[0]).strip(), str(r[2]).strip()): r for r in recs}
     wks = wk.strftime("%Y-%m-%d")
