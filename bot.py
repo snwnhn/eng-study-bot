@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
-"""영어 스터디 디스코드 자동 봇 — morning / evening / night / settle / check (구글 시트 연동)
+"""영어 스터디 디스코드 자동 봇 — morning / evening / night / settle / ledger / check (구글 시트 연동)
 
 실행 시각(KST)은 Apps Script가 정시에 workflow_dispatch로 깨우고, GitHub 예약 실행은 예비용.
-모드마다 허용 시간대가 있고, 같은 날(정산은 같은 주) 이미 올렸으면 다시 올리지 않음."""
+모드마다 허용 시간대가 있고, 같은 날(정산은 같은 주) 이미 올렸으면 다시 올리지 않음.
+
+정산 때: 벌금 대상자를 멘션하고, '입금 현황' 탭에서 입금 확인 안 된 지난 주차 벌금을 함께 안내.
+입금 확인: 시트 '입금 현황' 탭 D열 체크, 또는 관리자가 정산 채널에 '입금 이름 [MM/DD]' 작성."""
 import os, sys, json, time, subprocess, tempfile
 import datetime as dt
 import requests
@@ -18,6 +21,8 @@ CAPTURE_RANGE = "B1:Q27"           # 캡처할 범위 (10명 기준)
 COL_REST, COL_ABSENT, COL_REASON, COL_FINE = "N", "O", "P", "Q"
 ARCHIVE = True                     # 매주 주차 탭 복사 보관
 SHOW_LINK = True                   # 정산 글에 시트 링크 표시
+LEDGER_TAB = "입금 현황"           # 주차별 벌금 입금 장부 (없으면 자동 생성)
+BANK = "토스뱅크 모임통장"          # 벌금 입금처 안내 문구
 MEMBERS = [  # (시트 B열 이름, 디스코드 사용자명)
     ("승원", "2hseungwon"),
     ("인수", "jeonginsu5273"),
@@ -305,6 +310,14 @@ def check():
     except Exception as e:
         ok = False
         print("❌ 시트 열기 실패:", e)
+    try:
+        lw = sh.worksheet(LEDGER_TAB).get("A2:F500")
+        pend = [r for r in lw if len(r) >= 5 and not is_paid(r[3])]
+        print(f"✅ 입금 장부 '{LEDGER_TAB}': {len(lw)}건, 미입금 {len(pend)}건")
+        for r in pend:
+            print(f"   · {r[1]} {r[2]} {r[4]}")
+    except Exception as e:
+        print(f"ℹ️ 입금 장부 '{LEDGER_TAB}' 없음(첫 정산 또는 ledger 모드에서 자동 생성):", e)
     now = dt.datetime.now(KST)
     print(f"--- 오늘({now:%m/%d %H:%M} KST) 저녁 알림 미리보기 ---")
     evening(dry=True)
@@ -355,6 +368,120 @@ def num(v):
     return x if isinstance(x, (int, float)) else 0
 
 
+def week_label(mon):
+    """주 월요일 → '12월 3주차(12/14~12/20)' (그 주 목요일이 속한 달 기준)"""
+    th = mon + D(days=3)
+    return f"{th.month}월 {(th.day - 1) // 7 + 1}주차({mon:%m/%d}~{mon + D(days=6):%m/%d})"
+
+
+def tag_of(name, ids):
+    u = dict(MEMBERS).get(name)
+    return f"<@{ids[u]}>({name})" if u in ids else name
+
+
+def ledger_ws(sh):
+    """입금 현황 탭 (없으면 만들고 D열을 체크박스로)"""
+    import gspread
+    try:
+        return sh.worksheet(LEDGER_TAB)
+    except gspread.exceptions.WorksheetNotFound:
+        ws = sh.add_worksheet(LEDGER_TAB, rows=500, cols=6)
+        ws.update(values=[["주차 시작일", "주차", "이름", "입금 확인", "벌금", "메모"]], range_name="A1:F1")
+        sh.batch_update({"requests": [
+            {"setDataValidation": {"range": {"sheetId": ws.id, "startRowIndex": 1, "endRowIndex": 500,
+                                             "startColumnIndex": 3, "endColumnIndex": 4},
+                                   "rule": {"condition": {"type": "BOOLEAN"}}}},
+            {"repeatCell": {"range": {"sheetId": ws.id, "startRowIndex": 0, "endRowIndex": 1},
+                            "cell": {"userEnteredFormat": {"textFormat": {"bold": True}}},
+                            "fields": "userEnteredFormat.textFormat.bold"}},
+            {"updateSheetProperties": {"properties": {"sheetId": ws.id, "gridProperties": {"frozenRowCount": 1}},
+                                       "fields": "gridProperties.frozenRowCount"}}]})
+        return ws
+
+
+def is_paid(v):
+    return v is True or str(v).strip().upper() in ("TRUE", "O", "Y", "완료", "입금")
+
+
+def admin_paid_marks(since):
+    """since 이후 관리자가 정산 채널에 쓴 '입금 이름 [이름…] [MM/DD]' → [(이름, 'MM/DD' 또는 None)]"""
+    ch = hook_channel(WEBHOOK_SETTLE)
+    if not ch:
+        return []
+    marks, names = [], {n for n, _ in MEMBERS}
+    try:
+        for user, _, content in fetch(ch, since, dt.datetime.now(KST) + D(minutes=1)):
+            t = content.strip()
+            if user != ADMIN or not t.startswith("입금"):
+                continue
+            toks = t.split()[1:]
+            wk = next((x for x in toks if len(x) == 5 and x[2] == "/"), None)
+            marks += [(x, wk) for x in toks if x in names]
+    except Exception as e:
+        print("관리자 입금 표시 읽기 실패 → 시트 체크만 사용:", e)
+    return marks
+
+
+def update_ledger(sh, wk, fines, since):
+    """지난주 벌금(fines {이름: 금액})을 장부에 기록하고, wk 이전 주차의 미입금 [(월요일, 이름, 금액)] 반환"""
+    from gspread.utils import ValueInputOption, ValueRenderOption
+    ws = ledger_ws(sh)
+    rows = ws.get("A2:F500", value_render_option=ValueRenderOption.formatted)
+    recs = []
+    for r in rows:
+        r = (r + [""] * 6)[:6]
+        if str(r[0]).strip() and str(r[2]).strip():
+            recs.append(r)
+    key = {(str(r[0]).strip(), str(r[2]).strip()): r for r in recs}
+    wks = wk.strftime("%Y-%m-%d")
+    for name, fine in fines.items():
+        r = key.get((wks, name))
+        if r:
+            r[4] = int(fine)
+        else:
+            r = [wks, week_label(wk), name, False, int(fine), ""]
+            recs.append(r)
+            key[(wks, name)] = r
+    for name, w in admin_paid_marks(since):
+        for r in recs:
+            if str(r[2]).strip() == name and not is_paid(r[3]) and (w is None or r[0][5:].replace("-", "/") == w):
+                r[3], r[5] = True, (str(r[5]) + " 디스코드 입금 표시").strip()
+    recs.sort(key=lambda r: (str(r[0]), [n for n, _ in MEMBERS].index(r[2]) if r[2] in dict(MEMBERS) else 99))
+    out = [[str(r[0]).lstrip("'"), r[1], r[2], is_paid(r[3]), int(str(r[4]).replace(",", "").replace("원", "") or 0), r[5]] for r in recs]
+    if out:
+        ws.update(values=[["'" + r[0]] + r[1:] for r in out], range_name=f"A2:F{len(out) + 1}", value_input_option=ValueInputOption.user_entered)
+    unpaid = []
+    for r in out:
+        if not r[3] and r[4] > 0 and r[0] < wks:
+            unpaid.append((dt.datetime.fromisoformat(r[0]).replace(tzinfo=KST), r[2], r[4]))
+    return unpaid
+
+
+def unpaid_lines(unpaid, ids):
+    lines = []
+    for mon in sorted({m for m, _, _ in unpaid}):
+        items = [f"{tag_of(n, ids)} {f:,}원" for m, n, f in unpaid if m == mon]
+        lines.append(f"• {week_label(mon)}: " + ", ".join(items))
+    return lines
+
+
+def ledger():
+    """글은 올리지 않고, 벌금 계산기 탭에 있는 주차의 벌금을 입금 장부에 기록(처음 설정·보정용)"""
+    from gspread.utils import ValueRenderOption
+    _, sh = open_sheet()
+    ws = sh.worksheet(SHEET_TAB)
+    start = str(ws.get("C2")[0][0]).split("(")[0].strip()
+    wk = dt.datetime.fromisoformat(start).replace(tzinfo=KST)
+    col_b = ws.get("B5:B60")
+    row_of = {str(r[0]).strip(): 5 + i for i, r in enumerate(col_b) if r and str(r[0]).strip()}
+    rows = [(n, row_of[n]) for n, _ in MEMBERS if n in row_of]
+    got = ws.batch_get([f"{COL_FINE}{r}" for _, r in rows], value_render_option=ValueRenderOption.unformatted)
+    fines = {n: int(num(got[i])) for i, (n, _) in enumerate(rows) if num(got[i])}
+    print(f"{week_label(wk)} 벌금:", fines or "없음")
+    unpaid = update_ledger(sh, wk, fines, wk + D(days=7))
+    print("이전 주차 미입금:", [(f"{m:%m/%d}", n, f) for m, n, f in unpaid] or "없음")
+
+
 def settle():
     import gspread
     from gspread.utils import ValueInputOption, ValueRenderOption
@@ -402,11 +529,12 @@ def settle():
     got = ws.batch_get([f"L{r}" for _, r in rows] + [f"{COL_FINE}{r}" for _, r in rows],
                        value_render_option=ValueRenderOption.unformatted)
     k = len(rows)
-    fined, clean, total = [], [], 0
+    fined, clean, total, fines = [], [], 0, {}
     for i, (name, _) in enumerate(rows):
         both, fine = num(got[i]), num(got[k + i])
         total += fine
         if fine:
+            fines[name] = int(fine)
             fined.append(f"• {name} {int(fine):,}원 (둘 다 {int(both)}회)")
         elif name not in rested and name not in absent:
             clean.append(name)
@@ -423,11 +551,29 @@ def settle():
             pass
         sh.duplicate_sheet(ws.id, insert_sheet_index=len(sh.worksheets()), new_sheet_name=tab)
 
-    # 5) 정산방에 올리기 (표 캡처 이미지 + 제목 한 줄)
+    # 5) 입금 장부: 지난주 벌금 기록 + 이전 주차 미입금 확인
+    try:
+        unpaid = update_ledger(sh, wk, fines, this_mon - D(days=7))
+    except Exception as e:
+        print("입금 장부 처리 실패 → 미입금 안내 생략:", e)
+        unpaid = None
+    ids = member_ids()
+
+    # 6) 정산방에 올리기 (표 캡처 이미지 + 벌금 대상 멘션 + 미입금 안내)
     title = f"주간 정산 ({wk:%m/%d} ~ {wk + D(days=6):%m/%d})"
-    short = [f"📊 **{title}** · 합계 {int(total):,}원"]
+    short = [f"📊 **{title}** · 합계 {int(total):,}원", ""]
+    if fines:
+        short.append(f"💸 **{week_label(wk)} 벌금 입금 대상** ({BANK})")
+        short += [f"• {tag_of(n, ids)} {f:,}원" for n, f in fines.items()]
+    else:
+        short.append("🎉 이번 정산 벌금 대상 없음")
+    if unpaid:
+        short += ["", "⚠️ **아직 입금 확인이 안 된 벌금**"] + unpaid_lines(unpaid, ids)
+        short.append("입금하셨다면 관리자에게 알려주세요 🙏")
     if not_found:
         short.append("❗ 시트에 없는 이름: " + ", ".join(not_found))
+    if unpaid is None:
+        short.append("❗ 입금 장부 확인 실패 (미입금 안내 생략)")
     lines = [f"📊 **{title}**",
              f"기준: 단어+공부 둘 다 인증한 날 주 {int(goal)}회 · 부족 1회당 {int(unit):,}원", "",
              "💸 **벌금 대상**"] + (fined or ["• 없음 🎉"])
@@ -449,8 +595,9 @@ def settle():
     if SHOW_LINK:
         lines.append(f"📎 시트: https://docs.google.com/spreadsheets/d/{SHEET_ID}")
     post(WEBHOOK_SETTLE, "\n".join(short), [(f"settle_{wk:%Y-%m-%d}.png", png, "image/png")])
+    print("\n".join(short))
     print("\n".join(lines))
 
 
 if __name__ == "__main__":
-    {"morning": morning, "evening": evening, "night": night, "settle": settle, "check": check}[sys.argv[1]]()
+    {"morning": morning, "evening": evening, "night": night, "settle": settle, "ledger": ledger, "check": check}[sys.argv[1]]()
