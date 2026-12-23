@@ -20,8 +20,10 @@ CH_WORD  = "1560094879445418035"   # 단어 인증
 CH_REST  = "1567488692610793562"   # 휴식 신청
 ADMIN    = "2hseungwon"            # '불참 이름 사유'를 올릴 수 있는 관리자
 SHEET_TAB = "벌금 계산기"           # 구글 시트 탭 이름
-CAPTURE_RANGE = "B1:Q27"           # 캡처할 범위 (10명 기준)
-COL_REST, COL_ABSENT, COL_REASON, COL_FINE = "N", "O", "P", "Q"
+CAPTURE_RANGE = "B1:R27"           # 캡처할 범위 (10명 기준)
+COL_GOAL = "M"                     # 공휴일 주에만 보이는 '금주 기준' 칸 (L '둘 다 인증' 바로 옆)
+COL_REST, COL_ABSENT, COL_REASON, COL_FINE = "O", "P", "Q", "R"
+B3_DEFAULT = "시작일(월요일)을 입력하면 종료일은 자동"
 ARCHIVE = True                     # 매주 주차 탭 복사 보관
 SHOW_LINK = True                   # 정산 글에 시트 링크 표시
 LEDGER_TAB = "입금 현황"           # 주차별 벌금 입금 장부 (없으면 자동 생성)
@@ -494,6 +496,82 @@ def export_png(creds, gid):
             return f.read()
 
 
+def ensure_layout(sh, ws, wk):
+    """'둘 다 인증'(L) 옆에 '금주 기준'(M) 칸을 두고(없으면 한 번 삽입), 공휴일 주에만 보이게.
+    공휴일 주에는 B3에 빨간날 줄을 빨간 글씨로 표시, 아니면 원래 안내 문구로 복원"""
+    sid = ws.id
+    head = ws.get(f"{COL_GOAL}4")
+    col_b = ws.get("B5:B60")
+    rows = [5 + i for i, r in enumerate(col_b) if r and str(r[0]).strip()]
+    if not head or str(head[0][0]).strip() != "금주 기준":
+        reqs = [{"insertDimension": {"range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": 12,
+                                               "endIndex": 13}, "inheritFromBefore": True}}]
+        reqs += [{"mergeCells": {"range": {"sheetId": sid, "startRowIndex": r - 1, "endRowIndex": r + 1,
+                                           "startColumnIndex": 12, "endColumnIndex": 13}, "mergeType": "MERGE_ALL"}}
+                 for r in rows]
+        reqs.append({"repeatCell": {"range": {"sheetId": sid, "startRowIndex": 4, "endRowIndex": 60,
+                                              "startColumnIndex": 12, "endColumnIndex": 13},
+                                    "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": '0"회"'},
+                                                                   "horizontalAlignment": "CENTER",
+                                                                   "verticalAlignment": "MIDDLE",
+                                                                   "textFormat": {"bold": True,
+                                                                                  "foregroundColor": {"red": 0.85, "green": 0.19, "blue": 0.15}}}},
+                                    "fields": "userEnteredFormat(numberFormat,horizontalAlignment,verticalAlignment,textFormat)"}})
+        sh.batch_update({"requests": reqs})
+        vals = [{"range": f"{COL_GOAL}4", "values": [["금주 기준"]]}]
+        vals += [{"range": f"{COL_GOAL}{r}", "values": [[f'=IF($B{r}="","",$L$2)']]} for r in rows]
+        ws.batch_update(vals, value_input_option="USER_ENTERED")
+        print("레이아웃: '금주 기준' 칸 추가")
+    hs = week_holidays(wk)
+    goal = week_goal(wk)
+    red = {"red": 0.85, "green": 0.19, "blue": 0.15}
+    gray = {"red": 0.5, "green": 0.5, "blue": 0.5}
+    b3 = (f"🔴 빨간날 {len(hs)}일 · {hol_text(hs)} → 금주 충족 기준 {goal}회 (기본 {BASE_GOAL}회)"
+          if hs else B3_DEFAULT)
+    tf = ({"bold": True, "italic": False, "fontSize": 10, "foregroundColor": red} if hs
+          else {"bold": False, "italic": True, "fontSize": 9, "foregroundColor": gray})
+    sh.batch_update({"requests": [
+        {"updateDimensionProperties": {"range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": 12,
+                                                 "endIndex": 13},
+                                       "properties": {"hiddenByUser": not hs, "pixelSize": 84},
+                                       "fields": "hiddenByUser,pixelSize"}},
+        {"updateCells": {"range": {"sheetId": sid, "startRowIndex": 2, "endRowIndex": 3,
+                                   "startColumnIndex": 1, "endColumnIndex": 2},
+                         "rows": [{"values": [{"userEnteredValue": {"stringValue": b3},
+                                               "userEnteredFormat": {"textFormat": tf}}]}],
+                         "fields": "userEnteredValue,userEnteredFormat.textFormat"}}]})
+    print(f"레이아웃: {wk:%m/%d} 주 공휴일 {len(hs)}일 → '금주 기준' 칸 {'표시' if hs else '숨김'}")
+
+
+def layout(arg=None):
+    """layout: 현재 주(C2) 기준 표시 갱신 / layout preview YYYY-MM-DD: '미리보기' 탭에 그 주 표시 / layout del: 미리보기 삭제"""
+    import gspread
+    _, sh = open_sheet()
+    if arg == "del":
+        try:
+            sh.del_worksheet(sh.worksheet("미리보기"))
+            print("미리보기 탭 삭제")
+        except gspread.exceptions.WorksheetNotFound:
+            print("미리보기 탭 없음")
+        return
+    ws = sh.worksheet(SHEET_TAB)
+    if arg and arg.startswith("preview"):
+        ensure_layout(sh, ws, dt.datetime.fromisoformat(str(ws.get("C2")[0][0]).split("(")[0].strip()))
+        wk = dt.datetime.fromisoformat(arg.split()[1])
+        try:
+            sh.del_worksheet(sh.worksheet("미리보기"))
+        except gspread.exceptions.WorksheetNotFound:
+            pass
+        pv = sh.duplicate_sheet(ws.id, insert_sheet_index=len(sh.worksheets()), new_sheet_name="미리보기")
+        pv.batch_update([{"range": "C2", "values": [[wk.strftime("%Y-%m-%d")]]},
+                         {"range": "L2", "values": [[week_goal(wk)]]}], value_input_option="USER_ENTERED")
+        ensure_layout(sh, pv, wk)
+        print("미리보기 탭 gid:", pv.id)
+        return
+    start = str(ws.get("C2")[0][0]).split("(")[0].strip()
+    ensure_layout(sh, ws, dt.datetime.fromisoformat(start))
+
+
 def num(v):
     x = v[0][0] if v and v[0] else 0
     return x if isinstance(x, (int, float)) else 0
@@ -710,6 +788,7 @@ def settle():
 
     creds, sh = open_sheet()
     ws = sh.worksheet(SHEET_TAB)
+    ensure_layout(sh, ws, wk)
     col_b = ws.get("B5:B60")
     row_of = {str(r[0]).strip(): 5 + i for i, r in enumerate(col_b) if r and str(r[0]).strip()}
 
@@ -816,4 +895,9 @@ def settle():
 
 
 if __name__ == "__main__":
-    {"morning": morning, "evening": evening, "night": night, "settle": settle, "ledger": ledger, "check": check}[sys.argv[1]]()
+    args = " ".join(sys.argv[1:]).split()
+    if args[0] == "layout":
+        layout(" ".join(args[1:]) or None)
+    else:
+        {"morning": morning, "evening": evening, "night": night, "settle": settle, "ledger": ledger,
+         "check": check}[args[0]]()
