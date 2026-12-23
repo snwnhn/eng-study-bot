@@ -501,8 +501,8 @@ def ensure_layout(sh, ws, wk):
     공휴일 주에는 B3에 빨간날 줄을 빨간 글씨로 표시, 아니면 원래 안내 문구로 복원"""
     sid = ws.id
     head = ws.get(f"{COL_GOAL}4")
-    col_b = ws.get("B5:B60")
-    rows = [5 + i for i, r in enumerate(col_b) if r and str(r[0]).strip()]
+    col_bc = ws.get("B5:C60")
+    rows = [5 + i for i, r in enumerate(col_bc) if len(r) > 1 and str(r[0]).strip() and str(r[1]).strip() == "단어"]
     if not head or str(head[0][0]).strip() != "금주 기준":
         reqs = [{"insertDimension": {"range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": 12,
                                                "endIndex": 13}, "inheritFromBefore": True}}]
@@ -522,6 +522,16 @@ def ensure_layout(sh, ws, wk):
         vals += [{"range": f"{COL_GOAL}{r}", "values": [[f'=IF($B{r}="","",$L$2)']]} for r in rows]
         ws.batch_update(vals, value_input_option="USER_ENTERED")
         print("레이아웃: '금주 기준' 칸 추가")
+    # 멤버 줄 아래(합계·안내문)는 '금주 기준' 칸 비우기 + 안내문 문구를 주간 목표 기준으로
+    tail = (rows[-1] + 2) if rows else 25
+    sh.batch_update({"requests": [{"unmergeCells": {"range": {"sheetId": sid, "startRowIndex": tail - 1, "endRowIndex": 60,
+                                                              "startColumnIndex": 12, "endColumnIndex": 13}}}]})
+    ws.batch_clear([f"{COL_GOAL}{tail}:{COL_GOAL}60"])
+    for i, r in enumerate(col_bc):
+        t = str(r[0]) if r else ""
+        if t.startswith("둘 다 체크한") and "주 5회 이상" in t:
+            ws.update(values=[[t.replace("주 5회 이상", "주간 목표(공휴일 주는 '금주 기준') 이상")]],
+                      range_name=f"B{5 + i}")
     hs = week_holidays(wk)
     goal = week_goal(wk)
     red = {"red": 0.85, "green": 0.19, "blue": 0.15}
