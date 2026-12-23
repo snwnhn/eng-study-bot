@@ -5,7 +5,10 @@
 모드마다 허용 시간대가 있고, 같은 날(정산은 같은 주) 이미 올렸으면 다시 올리지 않음.
 
 정산 때: 벌금 대상자를 멘션하고, '입금 현황' 탭에서 입금 확인 안 된 지난 주차 벌금을 함께 안내.
-입금 확인: 시트 '입금 현황' 탭 D열 체크, 또는 관리자가 정산 채널에 '입금 이름 [MM/DD]' 작성."""
+입금 확인: 시트 '입금 현황' 탭 D열 체크, 또는 관리자가 정산 채널에 '입금 이름 [MM/DD]' 작성.
+입금 기한: 정산일(월)부터 2일(화 23:59). 수요일 아침에 기한 지난 미입금자에게 경고 1회(주 1회),
+경고 누적 2회면 스터디 마무리 안내('경고 기록' 탭). 공휴일(평일 빨간날)이 있는 주는 그 수만큼 주간 목표 차감,
+그 주 월요일 아침에 공지 채널로 안내."""
 import os, sys, json, time, subprocess, tempfile
 import datetime as dt
 import requests
@@ -23,6 +26,34 @@ ARCHIVE = True                     # 매주 주차 탭 복사 보관
 SHOW_LINK = True                   # 정산 글에 시트 링크 표시
 LEDGER_TAB = "입금 현황"           # 주차별 벌금 입금 장부 (없으면 자동 생성)
 BANK = "토스뱅크 모임통장"          # 벌금 입금처 안내 문구
+BASE_GOAL = 5                      # 기본 주간 목표(회). 평일 공휴일 수만큼 차감
+PAY_DAYS = 2                       # 입금 기한: 정산일(월)부터 2일 → 화요일 23:59
+RULE_START = "2026-12-29"          # 입금 기한 규칙 시작(그 전 주차 미입금도 이 날까지)
+WARN_TAB = "경고 기록"              # 경고 이력 탭 (없으면 자동 생성)
+WARN_LIMIT = 2                     # 경고 누적 이 횟수면 스터디 마무리
+NOTICE_CHANNEL = ""                # 공휴일 안내 채널 ID. 비우면 이름에 '공지'가 들어간 채널을 찾음
+# 평일·주말 포함 공휴일(대체공휴일 포함). 목표 차감은 월~금에 있는 날만 셈. 임시공휴일은 EXTRA_HOLIDAYS에 추가
+HOLIDAYS = {
+    "2026-01-01": "신정", "2026-02-16": "설날 연휴", "2026-02-17": "설날", "2026-02-18": "설날 연휴",
+    "2026-03-01": "삼일절", "2026-03-02": "삼일절 대체공휴일", "2026-05-01": "노동절", "2026-05-05": "어린이날",
+    "2026-05-24": "부처님오신날", "2026-05-25": "부처님오신날 대체공휴일", "2026-06-03": "지방선거일",
+    "2026-06-06": "현충일", "2026-07-17": "제헌절", "2026-08-15": "광복절", "2026-08-17": "광복절 대체공휴일",
+    "2026-09-24": "추석 연휴", "2026-09-25": "추석", "2026-09-26": "추석 연휴", "2026-10-03": "개천절",
+    "2026-10-05": "개천절 대체공휴일", "2026-10-09": "한글날", "2026-12-25": "성탄절",
+    "2027-01-01": "신정", "2027-02-06": "설날 연휴", "2027-02-07": "설날", "2027-02-08": "설날 연휴",
+    "2027-02-09": "설날 대체공휴일", "2027-03-01": "삼일절", "2027-05-01": "노동절", "2027-05-03": "노동절 대체공휴일",
+    "2027-05-05": "어린이날", "2027-05-13": "부처님오신날", "2027-06-06": "현충일", "2027-07-17": "제헌절",
+    "2027-07-19": "제헌절 대체공휴일", "2027-08-15": "광복절", "2027-08-16": "광복절 대체공휴일",
+    "2027-09-14": "추석 연휴", "2027-09-15": "추석", "2027-09-16": "추석 연휴", "2027-10-03": "개천절",
+    "2027-10-04": "개천절 대체공휴일", "2027-10-09": "한글날", "2027-10-11": "한글날 대체공휴일",
+    "2027-12-25": "성탄절", "2027-12-27": "성탄절 대체공휴일",
+    "2028-01-01": "신정", "2028-01-26": "설날 연휴", "2028-01-27": "설날", "2028-01-28": "설날 연휴",
+    "2028-03-01": "삼일절", "2028-04-12": "국회의원 선거일", "2028-05-01": "노동절", "2028-05-02": "부처님오신날",
+    "2028-05-05": "어린이날", "2028-06-06": "현충일", "2028-07-17": "제헌절", "2028-08-15": "광복절",
+    "2028-10-02": "추석 연휴", "2028-10-03": "개천절·추석", "2028-10-04": "추석 연휴", "2028-10-05": "추석 대체공휴일",
+    "2028-10-09": "한글날", "2028-12-25": "성탄절",
+}
+EXTRA_HOLIDAYS = {}                # 예: {"2027-06-03": "임시공휴일"}
 MEMBERS = [  # (시트 B열 이름, 디스코드 사용자명)
     ("승원", "2hseungwon"),
     ("인수", "jeonginsu5273"),
@@ -112,6 +143,34 @@ def joined(name, day):
     j = JOIN.get(name)
     d = day.date() if hasattr(day, "hour") else day
     return j is None or d >= dt.date.fromisoformat(j)
+
+
+def holiday_name(day):
+    d = day.date() if hasattr(day, "hour") else day
+    return {**HOLIDAYS, **EXTRA_HOLIDAYS}.get(d.isoformat())
+
+
+def week_holidays(mon):
+    """주(월요일 기준)의 평일(월~금) 공휴일 [(날짜, 이름)]"""
+    m = mon.date() if hasattr(mon, "hour") else mon
+    out = []
+    for i in range(5):
+        d = m + D(days=i)
+        n = holiday_name(d)
+        if n:
+            out.append((d, n))
+    return out
+
+
+def week_goal(mon):
+    return max(0, BASE_GOAL - len(week_holidays(mon)))
+
+
+WD = "월화수목금토일"
+
+
+def hol_text(hs):
+    return ", ".join(f"{d.month}/{d.day}({WD[d.weekday()]}) {n}" for d, n in hs)
 
 
 def midnight(t):
@@ -204,6 +263,56 @@ def post(hook, content, files=None):
     r.raise_for_status()
 
 
+def notice_channel():
+    if NOTICE_CHANNEL:
+        return NOTICE_CHANNEL
+    try:
+        chs = [c for c in api_get(f"/guilds/{GUILD_ID}/channels") if c.get("type") in (0, 5)]
+        cand = [c for c in chs if "공지" in c.get("name", "")]
+        cand.sort(key=lambda c: (0 if "전체" in c["name"] else 1, c.get("position", 0)))
+        return cand[0]["id"] if cand else None
+    except Exception as e:
+        print("공지 채널 찾기 실패:", e)
+        return None
+
+
+def post_channel(ch, content):
+    r = requests.post(f"{API}/channels/{ch}/messages", headers=HEADERS, timeout=30,
+                      json={"content": content, "allowed_mentions": {"parse": ["users"]}})
+    r.raise_for_status()
+
+
+def holiday_notice(now, dry=False):
+    """공휴일이 있는 주 월요일 아침: 공지 채널에 이번 주 목표 안내"""
+    if now.weekday() != 0:
+        return
+    hs = week_holidays(now)
+    if not hs:
+        return
+    goal = week_goal(now)
+    sun = now + D(days=6)
+    text = (f"📅 **이번 주({now:%m/%d}~{sun:%m/%d}) 인증 목표 안내**\n"
+            f"이번 주는 공휴일이 **{len(hs)}일**({hol_text(hs)}) 있어서, "
+            f"단어·공부 모두 **{goal}회만** 인증하셔도 괜찮아요! 🎉\n"
+            f"(평소 주 {BASE_GOAL}회 − 공휴일 {len(hs)}일 = {goal}회) 쉬는 날도 즐겁게 보내세요 😊")
+    if dry:
+        print(text)
+        return
+    ch = notice_channel()
+    if ch and posted_by_bot(ch, midnight(now), lambda t: t.startswith("📅")):
+        print("공휴일 안내 이미 올림 → 건너뜀")
+        return
+    try:
+        if not ch:
+            raise RuntimeError("공지 채널 없음")
+        post_channel(ch, text)
+    except Exception as e:
+        print("공지 채널 게시 실패 → 단어/공부 채널에 올림:", e)
+        for c, h in [(CH_WORD, WEBHOOK_WORD), (CH_STUDY, WEBHOOK_STUDY)]:
+            if not posted_by_bot(c, midnight(now), lambda t: t.startswith("📅")):
+                post(h, text)
+
+
 def morning(dry=False):
     now = dt.datetime.now(KST)
     if not dry and not in_window("morning", now):
@@ -215,6 +324,11 @@ def morning(dry=False):
             continue
         text = msgs[i % len(msgs)]
         print(text) if dry else post(hook, text)
+    for job in (holiday_notice, warn_overdue):
+        try:
+            job(now, dry)
+        except Exception as e:
+            print(f"{job.__name__} 실패:", e)
 
 
 def missing_today(now):
@@ -235,6 +349,9 @@ def evening(dry=False):
     now = dt.datetime.now(KST)
     if not dry and not in_window("evening", now):
         return
+    if holiday_name(now):
+        print(f"오늘은 공휴일({holiday_name(now)}) → 저녁 알림 없음")
+        return
     miss = missing_today(now)
     ids = member_ids()
     i = now.toordinal()
@@ -253,6 +370,9 @@ def evening(dry=False):
 def night(dry=False):
     now = dt.datetime.now(KST)
     if not dry and not in_window("night", now):
+        return
+    if holiday_name(now):
+        print(f"오늘은 공휴일({holiday_name(now)}) → 밤 리마인드 없음")
         return
     miss = missing_today(now)
     ids = member_ids()
@@ -319,6 +439,17 @@ def check():
     except Exception as e:
         print(f"ℹ️ 입금 장부 '{LEDGER_TAB}' 없음(첫 정산 또는 ledger 모드에서 자동 생성):", e)
     now = dt.datetime.now(KST)
+    mon = midnight(now) - D(days=now.weekday())
+    for w in (mon, mon + D(days=7)):
+        hs = week_holidays(w)
+        print(f"📅 {w:%m/%d} 주: 공휴일 {len(hs)}일 {hol_text(hs)} → 목표 {week_goal(w)}회")
+    ch = notice_channel()
+    print(f"{'✅' if ch else '❌'} 공지 채널: {ch}")
+    try:
+        wr = sh.worksheet(WARN_TAB).get("A2:E300")
+        print(f"✅ 경고 기록 {len(wr)}건")
+    except Exception:
+        print(f"ℹ️ '{WARN_TAB}' 탭 없음(첫 경고 때 자동 생성)")
     print(f"--- 오늘({now:%m/%d %H:%M} KST) 저녁 알림 미리보기 ---")
     evening(dry=True)
     print("--- 밤 리마인드 미리보기 ---")
@@ -430,7 +561,8 @@ def admin_paid_marks(since):
 
 
 def update_ledger(sh, wk, fines, since):
-    """지난주 벌금(fines {이름: 금액})을 장부에 기록하고, wk 이전 주차의 미입금 [(월요일, 이름, 금액)] 반환"""
+    """지난주 벌금(fines {이름: 금액})을 장부에 기록하고(wk=None이면 입금 표시만 반영),
+    wk 이전 주차의 미입금 [(월요일, 이름, 금액)] 반환"""
     from gspread.utils import ValueInputOption, ValueRenderOption
     ws = ledger_ws(sh)
     rows = ws.get("A2:F500", value_render_option=ValueRenderOption.formatted)
@@ -441,8 +573,8 @@ def update_ledger(sh, wk, fines, since):
         if r[0] and str(r[2]).strip():
             recs.append(r)
     key = {(str(r[0]).strip(), str(r[2]).strip()): r for r in recs}
-    wks = wk.strftime("%Y-%m-%d")
-    for name, fine in fines.items():
+    wks = wk.strftime("%Y-%m-%d") if wk else "9999-12-31"
+    for name, fine in (fines.items() if wk else []):
         r = key.get((wks, name))
         if r:
             r[4] = int(fine)
@@ -471,6 +603,74 @@ def unpaid_lines(unpaid, ids):
         items = [f"{tag_of(n, ids)} {f:,}원" for m, n, f in unpaid if m == mon]
         lines.append(f"• {week_label(mon)}: " + ", ".join(items))
     return lines
+
+
+def pay_deadline(item_mon):
+    """주차(월요일) 벌금의 입금 마감일(date): 다음 주 월요일 정산 + PAY_DAYS-1일, 규칙 시작 전 주차는 RULE_START"""
+    m = item_mon.date() if hasattr(item_mon, "hour") else item_mon
+    return max(m + D(days=7 + PAY_DAYS - 1), dt.date.fromisoformat(RULE_START))
+
+
+def warn_ws(sh):
+    import gspread
+    try:
+        return sh.worksheet(WARN_TAB)
+    except gspread.exceptions.WorksheetNotFound:
+        ws = sh.add_worksheet(WARN_TAB, rows=300, cols=5)
+        ws.update(values=[["입금 기한", "이름", "미입금 내역", "누적 경고", "결과"]], range_name="A1:E1")
+        return ws
+
+
+def warn_overdue(now, dry=False):
+    """수~일 아침: 이번 주 화요일 입금 기한이 지난 미입금자에게 경고 1회(주 1회). 누적 WARN_LIMIT회면 마무리 안내"""
+    today = now.date()
+    mon = today - D(days=today.weekday())
+    due = mon + D(days=PAY_DAYS - 1)
+    if today <= due or today <= dt.date.fromisoformat(RULE_START):
+        return
+    _, sh = open_sheet()
+    unpaid = update_ledger(sh, None, {}, dt.datetime.combine(mon - D(days=7), dt.time(), KST))
+    over = {}
+    for m, n, f in unpaid:
+        if pay_deadline(m) < today:
+            over.setdefault(n, []).append((m, f))
+    ws = warn_ws(sh)
+    rows = [(r + [""] * 5)[:5] for r in ws.get("A2:E300")]
+    count = {}
+    for r in rows:
+        if r[1]:
+            count[r[1]] = count.get(r[1], 0) + 1
+    done = {(norm_date(r[0]), r[1]) for r in rows if r[1]}
+    new = []
+    for n, _ in MEMBERS:
+        if n not in over or (due.isoformat(), n) in done or count.get(n, 0) >= WARN_LIMIT:
+            continue
+        c = count.get(n, 0) + 1
+        items = over[n]
+        detail = " · ".join(f"{week_label(dt.datetime.combine(m.date() if hasattr(m, 'hour') else m, dt.time()))} {f:,}원" for m, f in items)
+        new.append((n, c, sum(f for _, f in items), detail))
+    if not new:
+        print("입금 기한 경고 대상 없음")
+        return
+    ids = member_ids()
+    lines = [f"🚨 **입금 기한({due.month}/{due.day} 화 23:59) 지난 벌금 안내**"]
+    for n, c, tot, detail in new:
+        lines.append(f"• {tag_of(n, ids)} 미입금 {tot:,}원 ({detail}) → **경고 {c}회**")
+    lines.append(f"경고가 {WARN_LIMIT}회 쌓이면 아쉽지만 스터디를 마무리하게 돼요. 입금 후 관리자에게 알려주세요 🙏")
+    bye = [n for n, c, _, _ in new if c >= WARN_LIMIT]
+    for n in bye:
+        lines += ["", f"🌱 {tag_of(n, ids)}님은 경고가 {WARN_LIMIT}회 쌓여 이번 스터디 여정은 여기서 마무리하게 되었어요. "
+                      "그동안 함께해 주셔서 고마웠어요. 다시 도전하고 싶을 때 언제든 환영이에요!"]
+    text = "\n".join(lines)
+    if dry:
+        print(text)
+        return
+    ws.append_rows([[due.isoformat(), n, detail, c, "마무리" if c >= WARN_LIMIT else "경고"]
+                    for n, c, _, detail in new], value_input_option="USER_ENTERED")
+    post(WEBHOOK_SETTLE, text)
+    print(text)
+    if bye:
+        print("관리자 할 일: MEMBERS·시트에서 정리할 멤버 →", ", ".join(bye))
 
 
 def ledger():
@@ -513,8 +713,10 @@ def settle():
     col_b = ws.get("B5:B60")
     row_of = {str(r[0]).strip(): 5 + i for i, r in enumerate(col_b) if r and str(r[0]).strip()}
 
-    # 1) 시트에 기록 (시작일, 체크박스, 휴식(이번 주/이번 달)/불참/사유)
-    updates = [{"range": "C2", "values": [[wk.strftime("%Y-%m-%d")]]}]
+    # 1) 시트에 기록 (시작일, 주간 목표(공휴일 차감), 체크박스, 휴식(이번 주/이번 달)/불참/사유)
+    hs = week_holidays(wk)
+    updates = [{"range": "C2", "values": [[wk.strftime("%Y-%m-%d")]]},
+               {"range": "L2", "values": [[week_goal(wk)]]}]
     not_found = []
     for name, _ in MEMBERS:
         r = row_of.get(name)
@@ -570,6 +772,9 @@ def settle():
     # 6) 정산방에 올리기 (표 캡처 이미지 + 벌금 대상 멘션 + 미입금 안내)
     title = f"주간 정산 ({wk:%m/%d} ~ {wk + D(days=6):%m/%d})"
     short = [f"📊 **{title}** · 합계 {int(total):,}원", ""]
+    if hs:
+        short.append(f"📅 공휴일 {len(hs)}일({hol_text(hs)}) → 이번 정산 목표 주 {week_goal(wk)}회")
+    due = pay_deadline(wk)
     if fines:
         short.append(f"💸 **{week_label(wk)} 벌금 입금 대상** ({BANK})")
         short += [f"• {tag_of(n, ids)} {f:,}원" for n, f in fines.items()]
@@ -577,6 +782,9 @@ def settle():
         short.append("🎉 이번 정산 벌금 대상 없음")
     if unpaid:
         short += ["", "⚠️ **아직 입금 확인이 안 된 벌금**"] + unpaid_lines(unpaid, ids)
+    if fines or unpaid:
+        short.append(f"⏰ 입금 기한: **{due.month}/{due.day}({WD[due.weekday()]}) 23:59**까지 · "
+                     f"지나면 경고 1회, 경고 {WARN_LIMIT}회면 스터디 마무리")
         short.append("입금하셨다면 관리자에게 알려주세요 🙏")
     if not_found:
         short.append("❗ 시트에 없는 이름: " + ", ".join(not_found))
