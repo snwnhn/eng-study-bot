@@ -527,6 +527,10 @@ def ensure_layout(sh, ws, wk):
     sh.batch_update({"requests": [{"unmergeCells": {"range": {"sheetId": sid, "startRowIndex": tail - 1, "endRowIndex": 60,
                                                               "startColumnIndex": 12, "endColumnIndex": 13}}}]})
     ws.batch_clear([f"{COL_GOAL}{tail}:{COL_GOAL}60"])
+    sh.batch_update({"requests": [{"copyPaste": {
+        "source": {"sheetId": sid, "startRowIndex": tail - 1, "endRowIndex": 60, "startColumnIndex": 11, "endColumnIndex": 12},
+        "destination": {"sheetId": sid, "startRowIndex": tail - 1, "endRowIndex": 60, "startColumnIndex": 12, "endColumnIndex": 13},
+        "pasteType": "PASTE_FORMAT"}}]})
     for i, r in enumerate(col_bc):
         t = str(r[0]) if r else ""
         if t.startswith("둘 다 체크한") and "주 5회 이상" in t:
