@@ -6,7 +6,9 @@
 
 정산 때: 벌금 대상자를 멘션하고, '입금 현황' 탭에서 입금 확인 안 된 지난 주차 벌금을 함께 안내.
 입금 확인: 시트 '입금 현황' 탭 D열 체크, 또는 관리자가 정산 채널에 '입금 이름 [MM/DD]' 작성.
-입금 기한: 정산일(월)부터 2일(화 23:59). 수요일 아침에 기한 지난 미입금자에게 경고 1회(주 1회),
+입금 기한: 정산일(월)부터 2일(화 23:59). 화요일 아침 정산 채널에 마감 리마인드(미입금자 멘션).
+관리자가 토스 내역을 대조해 '입금 현황' H1에 확인 기준일(기한 이후)을 적으면, 그날 저녁(수~일 20시)
+기한 지난 미입금자에게 경고 1회(주 1회),
 경고 누적 2회면 스터디 마무리 안내('경고 기록' 탭). 공휴일(평일 빨간날)이 있는 주는 그 수만큼 주간 목표 차감,
 그 주 월요일 아침에 공지 채널로 안내."""
 import os, sys, json, time, subprocess, tempfile
@@ -30,7 +32,8 @@ LEDGER_TAB = "입금 현황"           # 주차별 벌금 입금 장부 (없으�
 BANK = "토스뱅크 모임통장"          # 벌금 입금처 안내 문구
 BASE_GOAL = 5                      # 기본 주간 목표(회). 평일 공휴일 수만큼 차감
 PAY_DAYS = 2                       # 입금 기한: 정산일(월)부터 2일 → 화요일 23:59
-RULE_START = "2026-12-29"          # 입금 기한 규칙 시작(그 전 주차 미입금도 이 날까지)
+RULE_START = "2026-12-29"
+CONFIRM_CELL = "H1"                # 입금 현황 탭: 토스 내역을 이 날짜까지 대조했다는 표시(G1 라벨). 이 날짜가 입금 기한 이후여야 경고 발송          # 입금 기한 규칙 시작(그 전 주차 미입금도 이 날까지)
 WARN_TAB = "경고 기록"              # 경고 이력 탭 (없으면 자동 생성)
 WARN_LIMIT = 2                     # 경고 누적 이 횟수면 스터디 마무리
 NOTICE_CHANNEL = ""                # 공휴일 안내 채널 ID. 비우면 이름에 '공지'가 들어간 채널을 찾음
@@ -326,7 +329,7 @@ def morning(dry=False):
             continue
         text = msgs[i % len(msgs)]
         print(text) if dry else post(hook, text)
-    for job in (holiday_notice, warn_overdue):
+    for job in (holiday_notice, pay_reminder):
         try:
             job(now, dry)
         except Exception as e:
@@ -351,6 +354,10 @@ def evening(dry=False):
     now = dt.datetime.now(KST)
     if not dry and not in_window("evening", now):
         return
+    try:
+        warn_overdue(now, dry)
+    except Exception as e:
+        print("warn_overdue 실패:", e)
     if holiday_name(now):
         print(f"오늘은 공휴일({holiday_name(now)}) → 저녁 알림 없음")
         return
@@ -713,14 +720,42 @@ def warn_ws(sh):
         return ws
 
 
+def pay_reminder(now, dry=False):
+    """화요일 아침: 오늘 23:59 입금 마감 리마인드(벌금 정산 채널, 미입금자 멘션)"""
+    if now.weekday() != PAY_DAYS - 1 or now.date() < dt.date.fromisoformat(RULE_START):
+        return
+    ch = hook_channel(WEBHOOK_SETTLE)
+    if not dry and ch and posted_by_bot(ch, midnight(now), lambda t: t.startswith("🔔")):
+        print("오늘 입금 리마인드 이미 올림 → 건너뜀")
+        return
+    _, sh = open_sheet()
+    mon = midnight(now) - D(days=now.weekday())
+    unpaid = update_ledger(sh, None, {}, mon - D(days=7))
+    if not unpaid:
+        print("입금 리마인드: 미입금 없음 → 글 없음")
+        return
+    ids = member_ids()
+    lines = [f"🔔 **오늘({now.month}/{now.day} 화) 23:59까지 벌금 입금 마감이에요**",
+             "아직 입금 확인이 안 된 벌금이에요. (토스뱅크 모임통장)"]
+    lines += unpaid_lines(unpaid, ids)
+    lines.append("이미 입금하셨다면 괜찮아요! 내일 입금 내역을 확인한 뒤, 기한이 지난 미입금 건만 다시 안내드릴게요 🙏")
+    text = "\n".join(lines)
+    print(text) if dry else post(WEBHOOK_SETTLE, text)
+
+
 def warn_overdue(now, dry=False):
-    """수~일 아침: 이번 주 화요일 입금 기한이 지난 미입금자에게 경고 1회(주 1회). 누적 WARN_LIMIT회면 마무리 안내"""
+    """수~일 저녁(입금 확인 기준일이 기한 이후일 때만): 이번 주 화요일 입금 기한이 지난 미입금자에게 경고 1회(주 1회). 누적 WARN_LIMIT회면 마무리 안내"""
     today = now.date()
     mon = today - D(days=today.weekday())
     due = mon + D(days=PAY_DAYS - 1)
     if today <= due or today <= dt.date.fromisoformat(RULE_START):
         return
     _, sh = open_sheet()
+    lw = ledger_ws(sh)
+    conf = norm_date((lw.acell(CONFIRM_CELL).value or ""))
+    if conf < due.isoformat():
+        print(f"입금 확인 기준일({conf or '없음'})이 기한({due}) 전 → 토스 내역 대조 후 경고 (오늘은 건너뜀)")
+        return
     unpaid = update_ledger(sh, None, {}, dt.datetime.combine(mon - D(days=7), dt.time(), KST))
     over = {}
     for m, n, f in unpaid:
@@ -925,4 +960,6 @@ if __name__ == "__main__":
         layout(" ".join(args[1:]) or None)
     else:
         {"morning": morning, "evening": evening, "night": night, "settle": settle, "ledger": ledger,
-         "check": check, "announce": announce}[args[0]]()
+         "check": check, "announce": announce,
+         "remind": lambda: pay_reminder(dt.datetime.now(KST), True),
+         "warn": lambda: warn_overdue(dt.datetime.now(KST), True)}[args[0]]()
