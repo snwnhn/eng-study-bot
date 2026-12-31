@@ -908,10 +908,21 @@ def settle():
     print("\n".join(lines))
 
 
+def announce():
+    """announce.md 내용을 벌금-정산 채널(타일러 웹후크)에 그대로 올림. 수동 실행 전용"""
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "announce.md")
+    text = open(p, encoding="utf-8").read().strip()
+    if not text:
+        print("announce.md 비어 있음 → 건너뜀")
+        return
+    post(WEBHOOK_SETTLE, text)
+    print(text)
+
+
 if __name__ == "__main__":
     args = " ".join(sys.argv[1:]).split()
     if args[0] == "layout":
         layout(" ".join(args[1:]) or None)
     else:
         {"morning": morning, "evening": evening, "night": night, "settle": settle, "ledger": ledger,
-         "check": check}[args[0]]()
+         "check": check, "announce": announce}[args[0]]()
